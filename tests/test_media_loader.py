@@ -14,12 +14,12 @@ import traceback
 import subprocess
 from unittest import mock
 
-COMFY_ROOT = "/home/npittas/ComfyUI-Easy-Install/ComfyUI-Easy-Install/ComfyUI"
+HERE = os.path.dirname(os.path.abspath(__file__))
+PKG = os.path.dirname(HERE)
+COMFY_ROOT = os.path.dirname(os.path.dirname(PKG))
 if COMFY_ROOT not in sys.path:
     sys.path.insert(0, COMFY_ROOT)
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-PKG = os.path.dirname(HERE)
 INIT = os.path.join(PKG, "__init__.py")
 WEB = os.path.join(PKG, "web", "media_loader.js")
 
@@ -157,7 +157,7 @@ def test_mp4():
         assert count == 10, count
         assert abs(fps - 25.0) < 1e-6, fps
         assert audio["sample_rate"] == 44100 and not np.count_nonzero(audio["waveform"].numpy())
-        assert img.shape[0] == 10, img.shape  # two-pass count matches fill count
+        assert img.shape[0] == 10, img.shape
         assert w == 64 and h == 48, (w, h)
         ranged = _run(path=p, first_frame=2, last_frame=5, output_fps=25.0)
         assert ranged.result[2] == 4 and ranged.result[0].shape[0] == 4
@@ -203,6 +203,24 @@ def test_audio_output():
         aligned = _run(path=path, first_frame=2, last_frame=5, output_fps=25.0, preset="LTX 2.3")
         assert aligned.result[5]["waveform"].shape == (1, 1, 17280)
     return "selected audio trimmed and pitch-preserving stretched to generated duration"
+
+
+def test_delayed_audio_keeps_its_source_position():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "delayed.mp4")
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi",
+            "-i", "color=c=black:s=64x48:r=24:d=4", "-itsoffset", "2", "-f", "lavfi",
+            "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", path,
+        ], check=True)
+        before = _run(path=path, last_frame=23, output_fps=0).result[5]["waveform"].numpy()
+        assert before.shape[-1] == 48000 and not np.any(before)
+        across = _run(path=path, first_frame=36, last_frame=59, output_fps=0).result[5]["waveform"].numpy()
+        assert across.shape[-1] == 48000
+        assert not np.any(across[..., :21600])
+        assert np.max(np.abs(across[..., 28800:])) > 0.01
+    return "Audio that starts late stays silent before its position in the selected video"
 
 
 def test_reverse():
@@ -280,6 +298,78 @@ def test_fps_independence():
         img = out.result[0].numpy()
         assert np.array_equal(img[12], img[9]) and np.array_equal(img[11], img[9])
     return "WAN@25=13, LTX@25=17, LTX@50=17, None=10; freeze rows == last source frame"
+
+
+def test_auto_output_fps():
+    from fractions import Fraction
+
+    with tempfile.TemporaryDirectory() as d:
+        source = os.path.join(d, "fractional.mp4")
+        fps = float(Fraction(30000, 1001))
+        assert _make_mp4(source, fps=Fraction(30000, 1001))
+        for requested, expected in [(0, fps), (25, 25)]:
+            data = {
+                "source_mode": "path", "video_file": "", "path": source,
+                "first_frame": 2, "last_frame": 5, "output_fps": requested,
+                "preset": "WAN", "pad_multiple": "2",
+            }
+            live = mod._live_metadata(data)
+            out = _run(**data)
+            assert math.isclose(live["source_fps"], fps)
+            assert live["output_fps"] == out.result[1] == expected
+            assert live["generated_count"] == out.result[2] == 5
+            assert math.isclose(live["generated_duration"], 5 / expected)
+            assert out.result[5]["waveform"].shape[-1] == round(5 / expected * 44100)
+        _png(os.path.join(d, "frame.png"), 8, 8, (10, 20, 30))
+        assert _run(path=d, output_fps=0).result[1] == 25
+    return "Auto preserves fractional source FPS; manual override and sequence fallback work"
+
+
+def test_late_trim_matches_display_order():
+    import av
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return "SKIP: ffmpeg unavailable"
+    with tempfile.TemporaryDirectory() as d:
+        for variable_rate in (False, True):
+            path = os.path.join(d, "vfr.mp4" if variable_rate else "cfr.mp4")
+            rate_filter = ["-vf", "setpts=N+floor(N/3)", "-fps_mode", "vfr"] if variable_rate else []
+            subprocess.run([
+                ffmpeg, "-nostdin", "-loglevel", "error", "-f", "lavfi",
+                "-i", "testsrc2=s=64x48:r=24:d=8", *rate_filter, "-c:v", "libx264",
+                "-g", "48", "-bf", "3", "-sc_threshold", "0", path,
+            ], check=True)
+            expected = []
+            frame_times = []
+            with av.open(path) as container:
+                stream = container.streams.video[0]
+                state = None
+                for index, frame in enumerate(container.decode(stream)):
+                    frame_times.append(frame.time)
+                    if 171 <= index <= 176:
+                        if state is None:
+                            image_format, highbit, alpha = mod._decide_video_format(frame)
+                            state = {"image_format": image_format, "highbit": highbit, "alpha": alpha,
+                                     "align_graph": None, "pad_rgb": np.zeros(3, dtype=np.float32)}
+                        expected.append(mod._process_video_frame(frame, state, stream))
+            assert len(expected) == 6
+            preview_times = mod._preview_frame_times(path)
+            if variable_rate:
+                assert len(preview_times) == len(frame_times) + 1
+                assert np.allclose(preview_times[:-1], frame_times, rtol=0, atol=1e-6)
+                start, duration = mod._video_audio_range(path, 170, 170, 24.0)
+                assert math.isclose(start, frame_times[170])
+                assert math.isclose(start + duration, frame_times[171])
+            else:
+                assert preview_times is None
+            out = _run(path=path, first_frame=171, last_frame=176, output_fps=0,
+                       preset="MiniMax H3", reverse=True)
+            images = out.result[0].numpy()
+            assert out.result[2] == 22
+            assert np.array_equal(images[:6], np.stack(expected[::-1]))
+            assert np.all(images[6:] == expected[0])
+    return "Late CFR and VFR trims match sequential decode with B-frames and reverse padding"
 
 
 def test_frame_range_and_duration():
@@ -384,12 +474,13 @@ def test_minimax_h3_explicit_out_and_grid():
 
 
 def test_output_fps_validation():
-    for bad in (0.0, -5.0, float("nan"), float("inf"), float("-inf")):
+    for bad in (True, -5.0, float("nan"), float("inf"), float("-inf")):
         r = _validate(output_fps=bad)
-        assert r == "output_fps must be a positive finite number", (bad, r)
-    # valid fps passes the fps gate (moves on to path checks)
-    assert _validate(output_fps=25.0) != "output_fps must be a positive finite number"
-    return "0/negative/nan/inf rejected at fps gate; 25.0 accepted"
+        assert r.startswith("output_fps must be"), (bad, r)
+    for valid in (0, 25.0):
+        r = _validate(output_fps=valid)
+        assert r is True or not r.startswith("output_fps must be"), r
+    return "Boolean, negative, and non-finite FPS rejected; Auto and manual values accepted"
 
 
 def test_padding():
@@ -436,22 +527,23 @@ def test_schema():
     for o in schema.outputs:
         json.dumps(o.as_dict())
     ofps = [i for i in schema.inputs if i.id == "output_fps"][0]
-    assert ofps.default == 25.0, ofps.default
+    assert ofps.default == 0.0, ofps.default
     return "node_id + 10 inputs + 6 outputs including AUDIO; schema serializable"
 
 
 def test_static():
-    src = open(INIT).read()
-    web = open(WEB).read()
+    with open(INIT, encoding="utf-8") as source, open(WEB, encoding="utf-8") as frontend:
+        src = source.read()
+        web = frontend.read()
     for bad in ("NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "INPUT_TYPES",
                 "IS_CHANGED", "VALIDATE_INPUTS", "torch.stack", "torch.cat", "sequence_fps",
                 "UploadType.video"):
         assert bad not in src, bad
     assert 'addDOMWidget("status"' in web
-    assert web.count("minWidth: 1") == 2
     assert 'fetch("/media-loader/probe"' in web and 'addEventListener("timeupdate", enforceRange)' in web
     assert "Inspecting source" in web and "live.probe()" in web
-    assert 'seekInput.ariaLabel = "Preview timeline"' in web
+    assert 'seekInput.ariaLabel = "Generated clip playback position"' in web
+    assert "createMediaTimeline" in web
     assert "reverseAnimation = requestAnimationFrame(tick)" in web
     assert 'position: "static"' in web and 'position: "absolute", left: "8px"' not in web
     assert "repairLegacyWidgetValues(this)" in web
@@ -483,7 +575,7 @@ def test_multichannel_browser_preview_audio():
     if not ffmpeg or not ffprobe:
         return "SKIP: ffmpeg/ffprobe unavailable"
 
-    with tempfile.TemporaryDirectory(dir=PKG) as d:
+    with tempfile.TemporaryDirectory() as d:
         source = os.path.join(d, "surround.mov")
         subprocess.run([
             ffmpeg, "-nostdin", "-loglevel", "error", "-y",
@@ -533,8 +625,10 @@ def test_ui_smoke():
 
 TESTS = [
     test_natural_sort, test_tiff, test_exr_clamp, test_invalid_sequence,
-    test_mp4, test_audio_output, test_reverse, test_rotation, test_highbit_alignment, test_highbit_policy,
-    test_fps_independence, test_frame_range_and_duration, test_minimax_h3_explicit_out_and_grid,
+    test_mp4, test_audio_output, test_delayed_audio_keeps_its_source_position,
+    test_reverse, test_rotation, test_highbit_alignment, test_highbit_policy,
+    test_fps_independence, test_auto_output_fps, test_late_trim_matches_display_order,
+    test_frame_range_and_duration, test_minimax_h3_explicit_out_and_grid,
     test_output_fps_validation, test_padding,
     test_alpha_composite, test_schema, test_static, test_broken_chapter_proxy,
     test_arch_path_mode, test_ui_smoke, test_multichannel_browser_preview_audio,

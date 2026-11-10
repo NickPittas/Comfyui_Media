@@ -3,12 +3,14 @@
 Loads MOV/MP4 video (upload or local path) or EXR/PNG/TIF/TIFF image-sequence
 folders (local path) into an IMAGE tensor plus fps / frame_count / width / height.
 
-Two-pass PyAV decode with a single final allocation: count in pass 1, fill one
-preallocated canvas in pass 2 (no per-frame list accumulation).
+Fast metadata probe, presentation-ordered packet index for eligible MOV/MP4
+files, and selected-range decode from a keyframe with a guarded sequential
+fallback. Output uses one preallocated canvas (no per-frame list accumulation).
 
-output_fps is a free positive float (default 25.0), independent of the temporal
-preset. Presets NEVER override fps and NEVER resample frames; they only pad the
-frame count via last-frame freeze:
+output_fps is a free float (default 0 for Auto), independent of the temporal
+preset. Auto uses the source rate for video and 25 fps for image sequences;
+positive values override it. Presets NEVER override fps and NEVER resample
+frames; they only pad the frame count via last-frame freeze:
   None      -> no temporal padding
   WAN       -> next 4n+1
   LTX 2.3   -> next 8n+1
@@ -53,9 +55,15 @@ _HIGHBIT_FORMATS = ("gbrpf32le", "gbrapf32le")
 _HEX_RE = re.compile(r"#[0-9A-Fa-f]{6}\Z")
 _PREVIEW_FILES = OrderedDict()
 _LIVE_PROBE_CACHE = OrderedDict()
+_VIDEO_INDEX_CACHE = OrderedDict()
+_VIDEO_INDEX_CACHE_BYTES = 0
+_VIDEO_INDEX_CACHE_LIMIT = 32 * 1024 * 1024
+_VIDEO_INDEX_CACHE_MAX_ITEMS = 8
+_VIDEO_INDEX_LOCK = threading.Lock()
 _PREVIEW_LOCK = threading.Lock()
 _PREVIEW_MAX_DIM = max(160, int(os.environ.get("MEDIA_LOADER_PREVIEW_MAX_DIM", "640")))
 _BROWSER_CODECS = {"h264", "vp8", "vp9", "av1"}
+_INDEXED_VIDEO_CODECS = {"h264", "hevc", "prores"}
 
 
 def _register_video_source(path, codec):
@@ -126,6 +134,20 @@ try:
         except (KeyError, TypeError, ValueError, OSError) as e:
             return _web.json_response({"error": str(e)}, status=400)
 
+    @_PromptServer.instance.routes.get("/media-loader/frame-times/{token}")
+    async def _serve_frame_times(request):
+        entry = _PREVIEW_FILES.get(request.match_info["token"])
+        if not entry:
+            raise _web.HTTPNotFound()
+        path, codec = entry
+        if codec not in _BROWSER_CODECS or codec not in _INDEXED_VIDEO_CODECS:
+            return _web.json_response({"frame_times": None})
+        try:
+            times = await asyncio.to_thread(_preview_frame_times, path)
+        except (OSError, ValueError):
+            times = None
+        return _web.json_response({"frame_times": times})
+
     @_PromptServer.instance.routes.post("/media-loader/upload")
     async def _upload_media_uncapped(request):
         filename = request.query.get("filename", "")
@@ -174,6 +196,10 @@ def _natural_key(name):
 
 def _normalize_pad_color(value):
     return "#000000" if value == "image" else value
+
+
+def _effective_output_fps(output_fps, source_fps):
+    return float(output_fps) if output_fps > 0 else float(source_fps or 25.0)
 
 
 def _hex_to_rgb01(hexstr):
@@ -363,31 +389,172 @@ def _process_video_frame(frame, state, stream):
     return np.ascontiguousarray(img)
 
 
+def _video_index_key(path):
+    stat = os.stat(path)
+    return os.path.realpath(path), stat.st_mtime_ns, stat.st_size
+
+
+def _cached_video_index(path, key=None):
+    if key is None:
+        key = _video_index_key(path)
+    with _VIDEO_INDEX_LOCK:
+        entry = _VIDEO_INDEX_CACHE.get(key)
+        if entry is not None:
+            _VIDEO_INDEX_CACHE.move_to_end(key)
+        return entry
+
+
+def _cache_video_index(path, entry, key=None):
+    global _VIDEO_INDEX_CACHE_BYTES
+    if key is None:
+        key = _video_index_key(path)
+    size = entry[0].nbytes + entry[1].nbytes
+    if size > _VIDEO_INDEX_CACHE_LIMIT:
+        return entry
+    with _VIDEO_INDEX_LOCK:
+        old = _VIDEO_INDEX_CACHE.pop(key, None)
+        if old is not None:
+            _VIDEO_INDEX_CACHE_BYTES -= old[0].nbytes + old[1].nbytes
+        _VIDEO_INDEX_CACHE[key] = entry
+        _VIDEO_INDEX_CACHE_BYTES += size
+        while (_VIDEO_INDEX_CACHE_BYTES > _VIDEO_INDEX_CACHE_LIMIT
+               or len(_VIDEO_INDEX_CACHE) > _VIDEO_INDEX_CACHE_MAX_ITEMS):
+            _old_key, old = _VIDEO_INDEX_CACHE.popitem(last=False)
+            _VIDEO_INDEX_CACHE_BYTES -= old[0].nbytes + old[1].nbytes
+    return entry
+
+
+def _build_video_index(path, codec, stream_frames, stream_start, time_base,
+                       container_start, first_pts):
+    """Return a defensible packet-PTS ordinal map for standard MOV/MP4 video."""
+    key = _video_index_key(path)
+    cached = _cached_video_index(path, key)
+    if cached is not None:
+        return cached
+    if (os.path.splitext(path)[1].lower() not in _VIDEO_EXTS
+            or codec not in _INDEXED_VIDEO_CODECS
+            or not stream_frames or stream_start is None or time_base is None
+            or first_pts is None):
+        return None
+
+    import av
+    container = av.open(path)
+    try:
+        stream = container.streams.video[0]
+        if (stream.codec_context.name != codec or stream.frames != stream_frames
+                or stream.start_time != stream_start or stream.time_base != time_base):
+            return None
+        packet_pts = []
+        packet_durations = []
+        for packet in container.demux(stream):
+            if not packet.size:
+                continue
+            if packet.is_corrupt or packet.is_discard or packet.pts is None:
+                return None
+            packet_pts.append(int(packet.pts))
+            packet_durations.append(int(packet.duration or 0))
+        if len(packet_pts) != stream_frames:
+            return None
+        ordered = sorted(zip(packet_pts, packet_durations))
+        pts = [item[0] for item in ordered]
+        if (len(pts) != len(set(pts)) or not pts or pts[0] != stream_start
+                or first_pts != pts[0]):
+            return None
+        pts_array = np.asarray(pts, dtype=np.int64)
+        duration_array = np.asarray([item[1] for item in ordered], dtype=np.int64)
+        pts_array.setflags(write=False)
+        duration_array.setflags(write=False)
+        entry = (pts_array, duration_array, codec, stream_start, float(time_base),
+                 container_start)
+        if _video_index_key(path) != key:
+            return None
+        return _cache_video_index(path, entry, key)
+    except (av.error.FFmpegError, OSError, OverflowError, ValueError):
+        return None
+    finally:
+        container.close()
+
+
+def _frame_geometry(frame):
+    width, height = frame.width, frame.height
+    rotation = frame.rotation or 0
+    if rotation % 180:
+        width, height = height, width
+    return height, width
+
+
+def _preview_frame_times(path):
+    """Return presentation boundaries only when they differ from the nominal FPS ruler."""
+    import av
+    with av.open(path) as container:
+        stream = container.streams.video[0]
+        rate = stream.average_rate or stream.base_rate or stream.guessed_rate
+        frame = next(container.decode(stream), None)
+        if (not rate or frame is None or container.start_time is None
+                or stream.frames > 250_000):
+            return None
+        index_args = (stream.codec_context.name, stream.frames, stream.start_time,
+                      stream.time_base, container.start_time, frame.pts)
+    index = _build_video_index(path, *index_args)
+    if index is None:
+        return None
+    pts, durations, _codec, _start, time_base, container_start = index
+    times = np.maximum(0, pts.astype(np.float64) * time_base - container_start / av.time_base)
+    nominal = np.arange(len(times), dtype=np.float64) / float(rate)
+    if np.max(np.abs(times - nominal)) < 0.001:
+        return None
+    last_duration = float(durations[-1]) * time_base
+    end = float(times[-1]) + (last_duration if last_duration > 0 else 1 / float(rate))
+    return times.round(6).tolist() + [end]
+
+
+def _count_video_frames(path, expected_size):
+    """Slow fallback for files without a defensible packet index; never converts pixels."""
+    import av
+    container = av.open(path)
+    try:
+        stream = container.streams.video[0]
+        count = 0
+        for frame in container.decode(stream):
+            if _frame_geometry(frame) != expected_size:
+                raise ValueError("video frame dimension mismatch at frame {}".format(count))
+            count += 1
+        if count == 0:
+            raise RuntimeError("no video frames decoded: {}".format(path))
+        return count
+    finally:
+        container.close()
+
+
 def _video_probe(path, pad_rgb):
     import av
     container = av.open(path)
-    stream = container.streams.video[0]
-    count = 0
-    state = None
-    H = W = None
-    for frame in container.decode(stream):
-        if state is None:
-            image_format, highbit, alpha = _decide_video_format(frame)
-            state = {"image_format": image_format, "highbit": highbit, "alpha": alpha,
-                     "align_graph": None, "pad_rgb": pad_rgb}
+    try:
+        stream = container.streams.video[0]
+        frame = next(container.decode(stream), None)
+        if frame is None:
+            raise RuntimeError("no video frames decoded: {}".format(path))
+        image_format, highbit, alpha = _decide_video_format(frame)
+        state = {"image_format": image_format, "highbit": highbit, "alpha": alpha,
+                 "align_graph": None, "pad_rgb": pad_rgb}
         img = _process_video_frame(frame, state, stream)
-        if H is None:
-            H, W = img.shape[0], img.shape[1]
-        elif img.shape[0] != H or img.shape[1] != W:
-            container.close()
-            raise ValueError("video frame dimension mismatch at frame {}".format(count))
-        count += 1
-    ar = stream.average_rate
-    source_fps = float(ar) if ar is not None else 1.0
-    container.close()
-    if count == 0:
-        raise RuntimeError("no video frames decoded: {}".format(path))
-    return count, H, W, source_fps, state["image_format"], state["highbit"], state["alpha"]
+        H, W = img.shape[0], img.shape[1]
+        source_fps = float(stream.average_rate or stream.base_rate or stream.guessed_rate or 1.0)
+        if not math.isfinite(source_fps) or source_fps <= 0:
+            source_fps = 1.0
+        codec = stream.codec_context.name
+        stream_frames = int(stream.frames or 0)
+        stream_start = stream.start_time
+        time_base = stream.time_base
+        container_start = container.start_time
+        first_pts = frame.pts
+    finally:
+        container.close()
+
+    index = _build_video_index(path, codec, stream_frames, stream_start, time_base,
+                               container_start, first_pts)
+    count = len(index[0]) if index is not None else _count_video_frames(path, (H, W))
+    return count, H, W, source_fps, image_format, highbit, alpha
 
 
 def _fast_video_metadata(path):
@@ -450,8 +617,8 @@ def _live_metadata(data):
     if last_frame != -1 and last_frame < first_frame:
         raise ValueError("last_frame must be -1 or >= first_frame")
     if (not isinstance(output_fps, (int, float)) or isinstance(output_fps, bool)
-            or not math.isfinite(output_fps) or output_fps <= 0):
-        raise ValueError("output_fps must be positive and finite")
+            or not math.isfinite(output_fps) or output_fps < 0):
+        raise ValueError("output_fps must be non-negative and finite")
     if preset not in VIDEO_PRESETS or multiple not in (2, 8, 16, 32, 64):
         raise ValueError("invalid preset or pad_multiple")
     if not isinstance(reverse, bool):
@@ -469,6 +636,7 @@ def _live_metadata(data):
         source_count, source_w, source_h, source_fps, codec = _fast_video_metadata(source)
         kind, preview_url = "video", _register_video_source(source, codec)
 
+    output_fps = _effective_output_fps(output_fps, source_fps)
     snapped_last = _snap_last_frame(first_frame, last_frame, preset)
     range_first, range_last, selected_count, requested_last, requested_count = _resolve_frame_range(
         source_count, first_frame, snapped_last, preset)
@@ -519,6 +687,27 @@ def _silence_audio(duration, sample_rate=44100, channels=2):
             "sample_rate": sample_rate}
 
 
+def _video_audio_range(path, first_frame, last_frame, source_fps):
+    fallback = (first_frame / source_fps, (last_frame - first_frame + 1) / source_fps)
+    index = _cached_video_index(path)
+    if index is None:
+        return fallback
+    pts, durations, _codec, _stream_start, time_base, container_start = index
+    if first_frame < 0 or last_frame >= len(pts) or container_start is None:
+        return fallback
+    start = (int(pts[first_frame]) * time_base) - (container_start / 1_000_000.0)
+    if last_frame + 1 < len(pts):
+        end_pts = int(pts[last_frame + 1])
+    elif durations[last_frame] > 0:
+        end_pts = int(pts[last_frame]) + int(durations[last_frame])
+    else:
+        return fallback
+    source_duration = (end_pts - int(pts[first_frame])) * time_base
+    if not math.isfinite(start) or not math.isfinite(source_duration) or start < 0 or source_duration <= 0:
+        return fallback
+    return start, source_duration
+
+
 def _selected_audio(path, start, source_duration, target_duration):
     if not os.path.isfile(path):
         return _silence_audio(target_duration)
@@ -544,12 +733,16 @@ def _selected_audio(path, start, source_duration, target_duration):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg is required for selected audio output")
-    command = [ffmpeg, "-nostdin", "-loglevel", "error", "-i", path,
-               "-ss", "{:.12g}".format(start), "-t", "{:.12g}".format(source_duration),
-               "-map", "0:a:0", "-vn"]
+    command = [ffmpeg, "-nostdin", "-loglevel", "error"]
+    if start > 0:
+        command += ["-ss", "{:.12g}".format(start)]
+    command += ["-i", path, "-map", "0:a:0", "-vn"]
+    filters = ["aresample=async=1:first_pts=0",
+               "atrim=duration={:.12g}".format(source_duration), "asetpts=PTS-STARTPTS"]
     audio_filter = _atempo_chain(source_duration / target_duration)
     if audio_filter:
-        command += ["-af", audio_filter]
+        filters.append(audio_filter)
+    command += ["-af", ",".join(filters)]
     command += ["-f", "f32le", "-acodec", "pcm_f32le",
                 "-ar", str(sample_rate), "-ac", str(channels), "-"]
     with tempfile.TemporaryFile() as output:
@@ -583,29 +776,104 @@ def _allocate_canvas(count_final, Hp, Wp, pad_rgb):
             "— reduce frame count or resolution".format(est_gb, count_final, Wp, Hp))
 
 
-def _video_decode_fill(path, first_frame, last_frame, selected_count, count_final,
-                       Hp, Wp, before_h, before_w, image_format, highbit, alpha, pad_rgb, reverse=False):
+def _sequential_video_frames(path):
     import av
-    canvas = _allocate_canvas(count_final, Hp, Wp, pad_rgb)
     container = av.open(path)
-    stream = container.streams.video[0]
+    try:
+        stream = container.streams.video[0]
+        for source_index, frame in enumerate(container.decode(stream)):
+            yield source_index, frame, stream
+    finally:
+        container.close()
+
+
+def _indexed_video_frames(path, first_frame, last_frame, index):
+    import av
+    pts, _durations, codec, stream_start, _time_base, _container_start = index
+    container = av.open(path)
+    try:
+        stream = container.streams.video[0]
+        if (stream.codec_context.name != codec or stream.frames != len(pts)
+                or stream.start_time != stream_start):
+            raise ValueError("video stream no longer matches its frame index")
+        container.seek(int(pts[first_frame]), stream=stream, backward=True, any_frame=False)
+        ordinal_by_pts = {int(frame_pts): ordinal for ordinal, frame_pts in enumerate(pts)}
+        next_ordinal = first_frame
+        for frame in container.decode(stream):
+            ordinal = ordinal_by_pts.get(frame.pts)
+            if ordinal is None:
+                raise ValueError("decoded frame timestamp is missing from the video index")
+            if ordinal < first_frame:
+                yield ordinal, frame, stream
+                continue
+            if ordinal > last_frame:
+                if next_ordinal <= last_frame:
+                    raise ValueError("indexed video range skipped a presentation frame")
+                return
+            if ordinal != next_ordinal:
+                raise ValueError("decoded video frames do not match indexed presentation order")
+            next_ordinal += 1
+            yield ordinal, frame, stream
+        if next_ordinal <= last_frame:
+            raise ValueError("indexed video range ended before all selected frames decoded")
+    finally:
+        container.close()
+
+
+def _write_video_frames(canvas, frames, first_frame, last_frame, selected_count,
+                        before_h, before_w, image_format, highbit, alpha, pad_rgb,
+                        reverse, expected_size):
     state = {"image_format": image_format, "highbit": highbit, "alpha": alpha,
              "align_graph": None, "pad_rgb": pad_rgb}
     written = 0
-    for source_index, frame in enumerate(container.decode(stream)):
-        if source_index < first_frame:
-            continue
-        if source_index > last_frame:
-            break
-        img = _process_video_frame(frame, state, stream)
-        h, w = img.shape[0], img.shape[1]
-        destination = selected_count - 1 - written if reverse else written
-        canvas[destination, before_h:before_h + h, before_w:before_w + w, :] = img
-        written += 1
-    container.close()
+    try:
+        for source_index, frame, stream in frames:
+            geometry = _frame_geometry(frame)
+            if expected_size is None:
+                expected_size = geometry
+            if geometry != expected_size:
+                raise ValueError("video frame dimension mismatch at frame {}".format(source_index))
+            if source_index > last_frame:
+                break
+            if source_index < first_frame:
+                continue
+            img = _process_video_frame(frame, state, stream)
+            if img.shape[:2] != expected_size:
+                raise ValueError("video frame dimension mismatch at frame {}".format(source_index))
+            destination = selected_count - 1 - written if reverse else written
+            canvas[destination, before_h:before_h + img.shape[0],
+                   before_w:before_w + img.shape[1], :] = img
+            written += 1
+    finally:
+        close = getattr(frames, "close", None)
+        if close is not None:
+            close()
     if written != selected_count:
-        raise RuntimeError("video frame range decoded {} frames, expected {}".format(written, selected_count))
-    if written < count_final:
+        raise RuntimeError("video frame range decoded {} frames, expected {}".format(
+            written, selected_count))
+    return written
+
+
+def _video_decode_fill(path, first_frame, last_frame, selected_count, count_final,
+                       Hp, Wp, before_h, before_w, image_format, highbit, alpha, pad_rgb,
+                       reverse=False, expected_h=None, expected_w=None):
+    canvas = _allocate_canvas(count_final, Hp, Wp, pad_rgb)
+    expected_size = (expected_h, expected_w) if expected_h is not None and expected_w is not None else None
+    index = _cached_video_index(path)
+    if index is not None:
+        try:
+            _write_video_frames(canvas, _indexed_video_frames(path, first_frame, last_frame, index),
+                                first_frame, last_frame, selected_count, before_h, before_w,
+                                image_format, highbit, alpha, pad_rgb, reverse, expected_size)
+            if selected_count < count_final:
+                canvas[selected_count:count_final] = canvas[selected_count - 1]
+            return canvas
+        except Exception:
+            canvas[:] = pad_rgb
+    _write_video_frames(canvas, _sequential_video_frames(path), first_frame, last_frame,
+                        selected_count, before_h, before_w, image_format, highbit, alpha,
+                        pad_rgb, reverse, expected_size)
+    if selected_count < count_final:
         canvas[selected_count:count_final] = canvas[selected_count - 1]
     return canvas
 
@@ -643,7 +911,8 @@ class MediaLoadVideoSequence(io.ComfyNode):
                 io.String.Input("path"),
                 io.Int.Input("first_frame", default=0, min=0, max=2147483647),
                 io.Int.Input("last_frame", default=-1, min=-1, max=2147483647),
-                io.Float.Input("output_fps", default=25.0, min=0.001, max=240.0),
+                io.Float.Input("output_fps", default=0.0, min=0.0, max=240.0,
+                               tooltip="0 uses the source video FPS or 25 FPS for an image sequence."),
                 io.Combo.Input("preset", options=list(VIDEO_PRESETS)),
                 io.Combo.Input("pad_multiple", options=["2", "8", "16", "32", "64"]),
                 io.Color.Input("pad_color", default="#000000"),
@@ -665,7 +934,6 @@ class MediaLoadVideoSequence(io.ComfyNode):
         pad_color = _normalize_pad_color(pad_color)
         pad_rgb = _hex_to_rgb01(pad_color)
         m = int(pad_multiple)
-        fps_out = float(output_fps)
         names = None
 
         if source_mode == "upload":
@@ -685,6 +953,7 @@ class MediaLoadVideoSequence(io.ComfyNode):
                 kind = "video"
                 count, H, W, source_fps, image_format, highbit, alpha = _video_probe(src_path, pad_rgb)
 
+        fps_out = _effective_output_fps(float(output_fps), source_fps)
         source_count = count
         snapped_last = _snap_last_frame(first_frame, last_frame, preset)
         range_first, range_last, selected_count, requested_last, requested_count = _resolve_frame_range(
@@ -696,7 +965,8 @@ class MediaLoadVideoSequence(io.ComfyNode):
         if kind == "video":
             canvas = _video_decode_fill(src_path, range_first, range_last, selected_count,
                                         count_final, Hp, Wp, before_h, before_w,
-                                        image_format, highbit, alpha, pad_rgb, reverse)
+                                        image_format, highbit, alpha, pad_rgb, reverse,
+                                        expected_h=H, expected_w=W)
         else:
             selected_names = names[range_first:range_last + 1]
             canvas = _sequence_decode_fill(selected_names, src_path, count_final, Hp, Wp,
@@ -704,9 +974,12 @@ class MediaLoadVideoSequence(io.ComfyNode):
 
         preview_url = None
         target_duration = count_final / fps_out
-        audio = _selected_audio(src_path, range_first / source_fps,
-                                selected_count / source_fps, target_duration) \
-            if kind == "video" and not reverse else _silence_audio(target_duration)
+        if kind == "video" and not reverse:
+            audio_start, audio_source_duration = _video_audio_range(
+                src_path, range_first, range_last, source_fps)
+            audio = _selected_audio(src_path, audio_start, audio_source_duration, target_duration)
+        else:
+            audio = _silence_audio(target_duration)
         image = torch.from_numpy(canvas)
         src_fps_str = "n/a" if source_fps is None else "{:.3f}".format(source_fps)
         source_seconds = "n/a" if not source_fps else "{:.3f}s".format(source_count / source_fps)
@@ -780,8 +1053,8 @@ class MediaLoadVideoSequence(io.ComfyNode):
         if last_frame != -1 and last_frame < first_frame:
             return "last_frame must be -1 or greater than or equal to first_frame"
         if (not isinstance(output_fps, (int, float)) or isinstance(output_fps, bool)
-                or not math.isfinite(output_fps) or output_fps <= 0):
-            return "output_fps must be a positive finite number"
+                or not math.isfinite(output_fps) or output_fps < 0):
+            return "output_fps must be a non-negative finite number"
         if not _HEX_RE.match(pad_color or ""):
             return "pad_color must be #RRGGBB hex (got {!r})".format(pad_color)
         if not isinstance(reverse, bool):

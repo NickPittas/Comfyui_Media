@@ -1,5 +1,6 @@
 // Media Load Video/Sequence — live metadata and range preview, no workflow run required.
 import { app } from "../../scripts/app.js";
+import { createMediaTimeline } from "./media_timeline.js";
 
 function ensureStatusWidget(node) {
     let widget = node.widgets?.find((w) => w.name === "status");
@@ -18,6 +19,7 @@ function ensureStatusWidget(node) {
         getMinHeight: statusHeight, getMaxHeight: statusHeight, getHeight: statusHeight,
     });
     widget.computeSize = () => [0, statusHeight()];
+    widget.computeLayoutSize = undefined;
     widget.serialize = false;
     renderMessage(node, "Inspecting source…");
     requestAnimationFrame(() => node.setSize?.([
@@ -64,6 +66,8 @@ function renderInfo(node, info) {
     Object.assign(cards.style, { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "7px" });
     const sourceDuration = info.source_duration == null ? "n/a" : `${info.source_duration.toFixed(3)} s`;
     const sourceFps = info.source_fps == null ? "n/a" : info.source_fps.toFixed(3);
+    const fpsMode = Number(widget(node, "output_fps").value) === 0 ? " (Auto)" : "";
+    const outputFps = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 7 }).format(info.output_fps);
     cards.append(
         metadataCard("ORIGINAL", "#6aa9ff", [
             ["Frames", String(info.source_count)], ["Duration", sourceDuration],
@@ -71,7 +75,7 @@ function renderInfo(node, info) {
         ]),
         metadataCard("GENERATED", "#78d89b", [
             ["Frames", String(info.generated_count)], ["Duration", `${info.generated_duration.toFixed(3)} s`],
-            ["Size", `${info.generated_width} × ${info.generated_height}`], ["FPS", String(info.output_fps)],
+            ["Size", `${info.generated_width} × ${info.generated_height}`], ["FPS", outputFps + fpsMode],
         ]),
     );
     const selection = document.createElement("div");
@@ -165,14 +169,17 @@ function installFrameSnapping(node, changed) {
     const preset = widget(node, "preset");
     let snapping = false;
 
-    const snapLast = () => {
-        if (snapping || Number(last.value) === -1 || preset.value === "None") return;
+    const alignedLast = (firstFrame, lastFrame) => {
         const divisor = preset.value === "WAN" ? 4 : preset.value === "LTX 2.3" ? 8 : 0;
-        const firstFrame = Number(first.value);
+        if (!divisor || !Number.isInteger(firstFrame) || !Number.isInteger(lastFrame) || lastFrame < firstFrame) {
+            return lastFrame;
+        }
+        return firstFrame + Math.ceil((lastFrame - firstFrame) / divisor) * divisor;
+    };
+    const snapLast = () => {
+        if (snapping) return;
         const lastFrame = Number(last.value);
-        if (!divisor || !Number.isInteger(firstFrame) || !Number.isInteger(lastFrame) || lastFrame < firstFrame) return;
-        const duration = lastFrame - firstFrame + 1;
-        const snappedLast = firstFrame + Math.ceil((duration - 1) / divisor) * divisor;
+        const snappedLast = alignedLast(Number(first.value), lastFrame);
         if (snappedLast === lastFrame) return;
         snapping = true;
         last.value = snappedLast;
@@ -190,9 +197,28 @@ function installFrameSnapping(node, changed) {
         };
     }
     snapLast();
+    return (firstFrame, lastFrame) => {
+        const oldFirst = first.value;
+        const oldLast = last.value;
+        const snappedLast = alignedLast(firstFrame, lastFrame);
+        if (oldFirst === firstFrame && oldLast === snappedLast) {
+            changed();
+            return snappedLast;
+        }
+        app.canvas?.emitBeforeChange?.();
+        first.value = firstFrame;
+        last.value = snappedLast;
+        if (first.value !== oldFirst) node.onWidgetChanged?.(first.name, first.value, oldFirst, first);
+        if (last.value !== oldLast) node.onWidgetChanged?.(last.name, last.value, oldLast, last);
+        node.graph?.incrementVersion?.();
+        app.canvas?.emitAfterChange?.();
+        node.setDirtyCanvas?.(true, true);
+        changed();
+        return snappedLast;
+    };
 }
 
-function installLiveMedia(node) {
+function installLiveMedia(node, commitRange) {
     let info;
     let previewVisible = false;
     let probeTimer;
@@ -206,31 +232,28 @@ function installLiveMedia(node) {
         border: "1px solid var(--border-color, #444)",
     });
     Object.assign(videoStage.style, {
-        flex: "0 0 auto", height: "180px", minHeight: "180px", minWidth: "0", overflow: "hidden", background: "#000",
+        position: "relative", width: "100%", flex: "1 0 auto", aspectRatio: "16 / 9",
+        minHeight: "180px", minWidth: "0", overflow: "hidden", background: "#000",
     });
-    Object.assign(video.style, { display: "block", width: "100%", height: "100%", objectFit: "contain" });
+    Object.assign(video.style, { position: "absolute", inset: "0", width: "100%", height: "100%", objectFit: "contain" });
     video.playsInline = true;
     video.muted = true;
     videoStage.append(video);
     previewContainer.append(videoStage);
     node.videoContainer = previewContainer;
+    const margin = 4;
+    const chromeHeight = 40 + 2 * margin;
     let aspect = 16 / 9;
-    const stageHeight = () => Math.max(180, Math.min(320, Math.round(((node.size[0] || 360) - 40) / aspect)));
-    const previewHeight = () => previewVisible ? stageHeight() + 48 : 0;
+    const previewMinHeight = () => {
+        if (!previewVisible) return 0;
+        const stageWidth = Math.max(0, (node.size[0] || 360) - 2 * margin - 2);
+        return Math.max(180, Math.ceil(stageWidth / aspect)) + chromeHeight + timeline.height;
+    };
     const previewWidget = node.addDOMWidget("media_preview", "video", previewContainer, {
-        serialize: false, canvasOnly: false, hideOnZoom: false,
-        getMinHeight: () => previewHeight(), getMaxHeight: () => previewHeight(), getHeight: () => previewHeight(),
+        serialize: false, canvasOnly: false, hideOnZoom: false, margin,
+        getMinHeight: previewMinHeight, getMaxHeight: () => previewVisible ? undefined : 0,
     });
     previewWidget.serialize = false;
-    previewWidget.computeSize = () => [0, previewHeight()];
-    const syncLayout = () => {
-        const width = `${Math.max(0, node.size[0] - 30)}px`;
-        const height = `${stageHeight()}px`;
-        if (previewContainer.style.width !== width) previewContainer.style.width = width;
-        if (videoStage.style.height !== height) videoStage.style.height = height;
-        const status = node.widgets?.find((w) => w.name === "status")?.element;
-        if (status && status.style.width !== width) status.style.width = width;
-    };
     let frameCallback;
     let holdAnimation;
     let reverseAnimation;
@@ -243,13 +266,51 @@ function installLiveMedia(node) {
     let scrubbing = false;
     let resumeAfterScrub = false;
     let requestNumber = 0;
+    let pendingSourceTime;
+    let activeSource;
+    let frameTimes;
+    const timeline = createMediaTimeline({
+        onScrub: (frame) => {
+            if (!info?.source_fps) return;
+            clearLoop();
+            video.pause();
+            pendingSourceTime = (sourceTime(frame) + sourceTime(frame + 1)) / 2;
+            if (video.readyState >= 1) seekSource();
+            updateControls();
+        },
+        onCommit: (first, last) => {
+            clearLoop();
+            video.pause();
+            updateControls();
+            return commitRange(first, last);
+        },
+    });
+
+    const seekSource = () => {
+        video.currentTime = Math.min(video.duration || Infinity, pendingSourceTime);
+        pendingSourceTime = undefined;
+        updateSourcePosition();
+    };
+
+    const sourceTime = (frame) => frameTimes?.[frame] ?? frame / info.source_fps;
+    const sourceFrameAt = (time) => {
+        if (!frameTimes) return Math.floor(time * info.source_fps + 0.001);
+        let low = 0;
+        let high = frameTimes.length - 1;
+        while (high - low > 1) {
+            const mid = Math.floor((low + high) / 2);
+            if (frameTimes[mid] <= time) low = mid;
+            else high = mid;
+        }
+        return low;
+    };
 
     const range = () => {
         if (!info?.source_fps) return;
         return {
-            start: info.first_frame / info.source_fps,
-            last: info.source_last_frame / info.source_fps,
-            end: (info.source_last_frame + 1) / info.source_fps,
+            start: sourceTime(info.first_frame),
+            last: sourceTime(info.source_last_frame),
+            end: sourceTime(info.source_last_frame + 1),
         };
     };
 
@@ -292,13 +353,35 @@ function installLiveMedia(node) {
         if (timeLabel) timeLabel.textContent = `${formatTime(current)} / ${formatTime(duration)}`;
         if (seekInput && !scrubbing) seekInput.value = String(current);
     };
+    const updateSourcePosition = () => {
+        const bounds = range();
+        if (!bounds) return;
+        const time = video.currentTime;
+        const frame = sourceFrameAt(time);
+        timeline.setPlayhead(frame);
+        if (frameTimes) {
+            const offset = info.reverse ? info.source_last_frame - frame : frame - info.first_frame;
+            updateTime(offset / info.output_fps);
+            return;
+        }
+        const elapsed = info.reverse ? bounds.last - time : time - bounds.start;
+        updateTime(elapsed / (video.playbackRate || 1));
+    };
     const seekToElapsed = (elapsed) => {
         const bounds = range();
         if (!bounds) return;
         const direction = info?.reverse ? -1 : 1;
         const origin = info?.reverse ? bounds.last : bounds.start;
-        const sourceTime = origin + direction * elapsed * (video.playbackRate || 1);
-        video.currentTime = Math.min(bounds.last, Math.max(bounds.start, sourceTime));
+        if (frameTimes) {
+            const offset = Math.min(info.selected_count - 1, Math.floor(elapsed * info.output_fps + 0.001));
+            const frame = (info.reverse ? info.source_last_frame : info.first_frame) + direction * offset;
+            video.currentTime = (sourceTime(frame) + sourceTime(frame + 1)) / 2;
+            timeline.setPlayhead(frame);
+        } else {
+            const time = origin + direction * elapsed * (video.playbackRate || 1);
+            video.currentTime = Math.min(bounds.last, Math.max(bounds.start, time));
+            timeline.setPlayhead(Math.round(video.currentTime * info.source_fps));
+        }
         updateTime(elapsed);
     };
     const restartAtStart = () => {
@@ -377,7 +460,7 @@ function installLiveMedia(node) {
         Object.assign(volumeInput.style, { width: "52px", flex: "0 0 52px", accentColor: "var(--p-button-primary-background, #777)" });
         playButton.type = muteButton.type = "button";
         playButton.ariaLabel = "Play or pause preview";
-        seekInput.ariaLabel = "Preview timeline";
+        seekInput.ariaLabel = "Generated clip playback position";
         muteButton.ariaLabel = "Mute or unmute preview";
         volumeInput.ariaLabel = "Preview volume";
         for (const eventName of ["pointerdown", "mousedown", "click", "dblclick", "wheel"])
@@ -423,20 +506,40 @@ function installLiveMedia(node) {
     };
     const enforceRange = () => {
         const bounds = range();
-        if (!bounds || loopTimer || scrubbing || info?.reverse) return;
+        if (!bounds || video.paused || loopTimer || scrubbing || info?.reverse) return;
         if (video.currentTime < bounds.start - 0.001) video.currentTime = bounds.start;
-        updateTime(Math.max(0, (video.currentTime - bounds.start) / (video.playbackRate || 1)));
+        updateSourcePosition();
         if (video.currentTime >= bounds.end - 0.001) restart();
     };
     const monitorFrames = () => {
         enforceRange();
         if (video?.requestVideoFrameCallback) frameCallback = video.requestVideoFrameCallback(monitorFrames);
     };
-    const applyPreview = () => {
+    const loadFrameTimes = async (url) => {
+        const token = /^\/media-loader\/preview\/([\w-]+)$/.exec(info.preview_url)?.[1];
+        if (!token) return;
+        try {
+            const response = await fetch(`/media-loader/frame-times/${token}`);
+            if (!response.ok) return;
+            const { frame_times: times } = await response.json();
+            if (video.src !== url || times?.length !== info?.source_count + 1) return;
+            const sourceFrame = Math.min(info.source_count - 1, sourceFrameAt(pendingSourceTime ?? video.currentTime));
+            frameTimes = times;
+            timeline.setFrameTimes(times);
+            if (!video.paused || loopTimer || reverseAnimation !== undefined) {
+                playFromElapsed(Number(seekInput.value));
+            } else {
+                pendingSourceTime = (sourceTime(sourceFrame) + sourceTime(sourceFrame + 1)) / 2;
+                if (video.readyState >= 1) seekSource();
+            }
+        } catch {
+            // Playback can use the nominal FPS when exact presentation times are unavailable.
+        }
+    };
+    const applyPreview = (autoplay = true) => {
         const wasVisible = previewVisible;
         previewVisible = Boolean(info?.preview_url);
         previewContainer.style.display = previewVisible ? "flex" : "none";
-        syncLayout();
         if (previewVisible !== wasVisible) {
             node._widgetSlotsDirty = true;
             node.setDirtyCanvas?.(true, true);
@@ -444,23 +547,45 @@ function installLiveMedia(node) {
         requestAnimationFrame(() => node.setSize?.([
             Math.max(node.size[0], 360), Math.max(node.size[1], node.computeSize()[1]),
         ]));
+        const wasPlaying = !video.paused || Boolean(loopTimer) || reverseAnimation !== undefined;
+        const elapsed = Number(seekInput.value);
         clearLoop();
         if (!previewVisible) {
-            video.pause(); video.removeAttribute("src"); video.load();
+            pendingSourceTime = undefined;
+            frameTimes = undefined;
+            video.pause();
+            if (video.hasAttribute("src")) {
+                video.removeAttribute("src");
+                video.load();
+            }
             return;
         }
         const url = new URL(info.preview_url, window.location.href).href;
-        if (video.src !== url) video.src = url;
+        const newSource = video.src !== url;
+        if (newSource) {
+            pendingSourceTime = undefined;
+            frameTimes = undefined;
+            aspect = (info.source_width / info.source_height) || 16 / 9;
+            videoStage.style.aspectRatio = String(aspect);
+            video.src = url;
+            loadFrameTimes(url);
+        }
+        timeline.update(info);
         video.controls = false;
         video.loop = false;
-        video.autoplay = !info.reverse;
         video.playbackRate = Math.min(16, Math.max(0.0625, info.output_fps / info.source_fps));
         if (info.reverse) video.muted = true;
         seekInput.max = String(generatedDuration());
-        seekInput.value = "0";
-        seekToElapsed(0);
+        if (newSource) {
+            seekToElapsed(0);
+            if (autoplay) playFromElapsed(0);
+        } else if (wasPlaying) {
+            playFromElapsed(elapsed);
+        } else {
+            video.pause();
+            updateSourcePosition();
+        }
         updateControls();
-        playFromElapsed(0);
     };
 
     video.addEventListener("timeupdate", enforceRange);
@@ -470,22 +595,18 @@ function installLiveMedia(node) {
     video.addEventListener("volumechange", updateControls);
     video.addEventListener("loadedmetadata", () => {
         if (!video.videoWidth || !video.videoHeight) return;
+        if (pendingSourceTime !== undefined) seekSource();
         aspect = video.videoWidth / video.videoHeight;
-        syncLayout();
+        videoStage.style.aspectRatio = String(aspect);
         node._widgetSlotsDirty = true;
         node.setDirtyCanvas?.(true, true);
         const needed = node.computeSize()[1];
         if (node.size[1] < needed) node.setSize([node.size[0], needed]);
     });
     attachControls();
+    timeline.element.style.flex = "0 0 auto";
+    previewContainer.append(timeline.element);
     if (video.requestVideoFrameCallback) frameCallback = video.requestVideoFrameCallback(monitorFrames);
-
-    const onResize = node.onResize;
-    node.onResize = function (...args) {
-        onResize?.apply(this, args);
-        syncLayout();
-    };
-    syncLayout();
 
     const payload = () => ({
         source_mode: widget(node, "source_mode").value,
@@ -502,16 +623,38 @@ function installLiveMedia(node) {
     const probe = () => {
         clearTimeout(probeTimer);
         const current = ++requestNumber;
-        renderMessage(node, "Inspecting source…");
+        const data = payload();
+        const source = JSON.stringify([data.source_mode, data.source_mode === "upload" ? data.video_file : data.path]);
+        if (source !== activeSource) {
+            activeSource = source;
+            info = undefined;
+            applyPreview();
+        }
+        if (!info) renderMessage(node, "Inspecting source…");
         probeTimer = setTimeout(async () => {
             try {
-                const response = await fetch("/media-loader/probe", {
-                    method: "POST", headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify(payload()),
-                });
-                const result = await response.json();
+                const request = async (params) => {
+                    const response = await fetch("/media-loader/probe", {
+                        method: "POST", headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(params),
+                    });
+                    const result = await response.json();
+                    return { ok: response.ok, result };
+                };
+                const { ok, result } = await request(data);
                 if (current !== requestNumber) return;
-                if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+                if (!ok) {
+                    if (!info && /^((first|last)_frame)/.test(result.error)) {
+                        const full = await request({ ...data, first_frame: 0, last_frame: -1 });
+                        if (current !== requestNumber) return;
+                        if (full.ok) {
+                            info = full.result;
+                            applyPreview(false);
+                            throw new Error(`${result.error}. Set a new trim on the timeline.`);
+                        }
+                    }
+                    throw new Error(result.error || "Probe request failed");
+                }
                 info = result;
                 renderInfo(node, result);
                 applyPreview();
@@ -532,6 +675,8 @@ function installLiveMedia(node) {
     }
     const onRemoved = node.onRemoved;
     node.onRemoved = function () {
+        requestNumber++;
+        info = undefined;
         clearTimeout(probeTimer); clearLoop();
         if (frameCallback && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(frameCallback);
         video.pause();
@@ -549,8 +694,8 @@ app.registerExtension({
             onNodeCreated?.apply(this, arguments);
             ensureStatusWidget(this);
             installVideoUploadPicker(this);
-            const live = installLiveMedia(this);
-            installFrameSnapping(this, live.probe);
+            const commitRange = installFrameSnapping(this, () => this.__mediaLive?.probe());
+            const live = installLiveMedia(this, commitRange);
             this.__mediaLive = live;
             live.probe();
         };

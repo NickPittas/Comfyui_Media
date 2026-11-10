@@ -93,10 +93,11 @@ function browse(node) {
 function install(node) {
     const box = element("div", document.createDocumentFragment(), {
         width: "100%", minWidth: "0", boxSizing: "border-box", padding: "6px",
+        display: "flex", flexDirection: "column",
         color: "var(--fg-color, #ddd)", background: "var(--comfy-input-bg, #181818)",
         font: "12px system-ui, sans-serif",
     });
-    const stage = element("div", box, { position: "relative", width: "100%", flex: "0 0 auto", background: "#000", overflow: "hidden" });
+    const stage = element("div", box, { position: "relative", width: "100%", minWidth: "0", flex: "1 0 auto", aspectRatio: "16 / 9", background: "#000", overflow: "hidden" });
     const videoStyle = { position: "absolute", inset: "0", width: "100%", height: "100%", objectFit: "contain" };
     const video = element("video", stage, videoStyle);
     const reference = element("video", stage, { ...videoStyle, pointerEvents: "none" });
@@ -161,38 +162,21 @@ function install(node) {
     syncMute();
     const footer = element("div", box, { display: "flex", gap: "8px", alignItems: "center", marginTop: "6px", height: "18px", overflow: "hidden", flex: "0 0 auto" });
     const saved = element("span", footer, { flex: "1", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" });
-    // Fixed size contract (MiniMax-Director pattern): the widget DICTATES its height —
-    // widget.computeSize is the highest-precedence branch in litegraph's _arrangeWidgets,
-    // so the slot is fixed (never redistributed) and the node auto-grows to fit the stack.
-    // The DOM is pinned to the same numbers; nothing is measured, nothing can overflow.
-    const CHROME = 116;                // box padding + the three fixed rows below the stage
-    const STAGE_MAX = 320;
-    let aspect = 16 / 9;               // videoWidth / videoHeight; reset when unloaded
-    const stageHeight = () => Math.min(Math.round(((node.size[0] || 360) - 40) / aspect), STAGE_MAX);
-    const widgetHeight = () => stageHeight() + CHROME;
-    const syncLayout = () => {
-        const h = `${stageHeight()}px`;
-        if (stage.style.height !== h) stage.style.height = h;
-        // Pin width too: the Vue-nodes host shrinkwraps content, so width:100% collapses.
-        const w = `${Math.max(0, node.size[0] - 30)}px`;
-        if (box.style.width !== w) box.style.width = w;
+    // The stage has a width-based natural height, then grows into extra node height.
+    const margin = 4;
+    const chromeHeight = 116 + 2 * margin;
+    let aspect = 16 / 9;
+    const widgetMinHeight = () => {
+        const stageWidth = Math.max(0, (node.size[0] || 360) - 2 * margin - 12);
+        return Math.ceil(stageWidth / aspect) + chromeHeight;
     };
     const widget = node.addDOMWidget("media_video_preview", "video", box, {
-        serialize: false, hideOnZoom: false,
-        getMinHeight: widgetHeight, getMaxHeight: widgetHeight, getHeight: widgetHeight,
+        serialize: false, hideOnZoom: false, margin,
+        getMinHeight: widgetMinHeight,
     });
     widget.serialize = false;
-    widget.computeSize = () => [0, widgetHeight()];
     for (const event of ["pointerdown", "mousedown", "click", "dblclick", "wheel"])
         box.addEventListener(event, (e) => e.stopPropagation());
-    const origOnResize = node.onResize;
-    node.onResize = function (...args) {
-        origOnResize?.apply(this, args);
-        syncLayout();
-    };
-    syncLayout();
-    node.setSize?.([Math.max(node.size[0], 360), Math.max(node.size[1], node.computeSize()[1])]);
-
     let fps = 24;
     let frames = 0;
     let comparing = false;
@@ -268,7 +252,7 @@ function install(node) {
     video.addEventListener("loadedmetadata", () => {
         if (video.videoWidth && video.videoHeight) {
             aspect = video.videoWidth / video.videoHeight;
-            syncLayout();
+            stage.style.aspectRatio = String(aspect);
             // Tell litegraph the slot changed; arrange() grows the node on the next draw.
             node._widgetSlotsDirty = true;
             node.setDirtyCanvas?.(true, true);
@@ -290,13 +274,13 @@ function install(node) {
     browseButton.type = "button";
     browseButton.textContent = "Browse server output…";
     browseButton.onclick = () => { closeBrowser?.(); closeBrowser = browse(node); };
-    // Pin to the button's height or distributeSpace hands the row all surplus node height.
-    const browseH = () => 36;
-    const browseWidget = node.addDOMWidget("media_video_browse", "button", browseHost, {
-        serialize: false, getMinHeight: browseH, getMaxHeight: browseH, getHeight: browseH,
+    const browseWidget = node.addDOMWidget("media_video_browse", "media-video-browse", browseHost, {
+        serialize: false,
     });
     browseWidget.serialize = false;
+    // Keep this row fixed in both the canvas and Vue widget layouts.
     browseWidget.computeSize = () => [0, 32];
+    browseWidget.computeLayoutSize = undefined;
     // Browse edits `subfolder`/`output_root`; put it directly above `subfolder`.
     const browseAt = node.widgets.indexOf(browseWidget);
     const subfolderAt = node.widgets.findIndex((w) => w.name === "subfolder");
@@ -304,6 +288,7 @@ function install(node) {
         node.widgets.splice(browseAt, 1);
         node.widgets.splice(subfolderAt, 0, browseWidget);
     }
+    node.setSize?.([Math.max(node.size[0], 360), Math.max(node.size[1], node.computeSize()[1])]);
     const onRemoved = node.onRemoved;
     node.onRemoved = function () {
         closeBrowser?.();
@@ -325,7 +310,8 @@ function install(node) {
         download.style.display = "none";
         empty.style.display = "grid";
         aspect = 16 / 9;
-        syncLayout();
+        stage.style.aspectRatio = String(aspect);
+        node._widgetSlotsDirty = true;
         frame.textContent = "–";
         display();
     };
