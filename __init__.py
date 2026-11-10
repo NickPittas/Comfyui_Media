@@ -12,6 +12,7 @@ frame count via last-frame freeze:
   None      -> no temporal padding
   WAN       -> next 4n+1
   LTX 2.3   -> next 8n+1
+  MiniMax H3 -> next 17n+5 (minimum 5)
 """
 import os
 import re
@@ -163,6 +164,8 @@ except (ImportError, AttributeError):
 # pure helpers (unit-testable, no media deps)
 # ---------------------------------------------------------------------------
 
+VIDEO_PRESETS = ("None", "WAN", "LTX 2.3", "MiniMax H3")
+
 def _natural_key(name):
     # re.split(r'(\d+)', s) alternates non-digit/digit by parity, so element
     # types are consistent across names at every index -> safe to compare.
@@ -183,11 +186,15 @@ def _align_count(count, preset):
         return ((count - 2) // 4 + 1) * 4 + 1
     if preset == "LTX 2.3":
         return ((count - 2) // 8 + 1) * 8 + 1
+    if preset == "MiniMax H3":
+        return max(5, ((count - 5 + 16) // 17) * 17 + 5)
     return count
 
 
 def _snap_last_frame(first_frame, last_frame, preset):
-    if last_frame == -1 or preset == "None":
+    # H3 preserves the entered OUT as the source endpoint; its generated OUT is
+    # reported after source-range resolution, when only padding is added.
+    if last_frame == -1 or preset in ("None", "MiniMax H3"):
         return last_frame
     duration = last_frame - first_frame + 1
     return first_frame + _align_count(duration, preset) - 1
@@ -204,6 +211,8 @@ def _resolve_frame_range(total_frames, first_frame, last_frame, preset):
         raise ValueError("last_frame must be -1 or greater than or equal to first_frame")
     selected_count = source_last - first_frame + 1
     requested_count = requested_last - first_frame + 1
+    if preset == "MiniMax H3":
+        requested_last = first_frame + _align_count(requested_count, preset) - 1
     return first_frame, source_last, selected_count, requested_last, requested_count
 
 
@@ -443,7 +452,7 @@ def _live_metadata(data):
     if (not isinstance(output_fps, (int, float)) or isinstance(output_fps, bool)
             or not math.isfinite(output_fps) or output_fps <= 0):
         raise ValueError("output_fps must be positive and finite")
-    if preset not in ("None", "WAN", "LTX 2.3") or multiple not in (2, 8, 16, 32, 64):
+    if preset not in VIDEO_PRESETS or multiple not in (2, 8, 16, 32, 64):
         raise ValueError("invalid preset or pad_multiple")
     if not isinstance(reverse, bool):
         raise ValueError("reverse must be boolean")
@@ -635,7 +644,7 @@ class MediaLoadVideoSequence(io.ComfyNode):
                 io.Int.Input("first_frame", default=0, min=0, max=2147483647),
                 io.Int.Input("last_frame", default=-1, min=-1, max=2147483647),
                 io.Float.Input("output_fps", default=25.0, min=0.001, max=240.0),
-                io.Combo.Input("preset", options=["None", "WAN", "LTX 2.3"]),
+                io.Combo.Input("preset", options=list(VIDEO_PRESETS)),
                 io.Combo.Input("pad_multiple", options=["2", "8", "16", "32", "64"]),
                 io.Color.Input("pad_color", default="#000000"),
                 io.Boolean.Input("reverse", default=False),

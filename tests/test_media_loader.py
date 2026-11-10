@@ -341,6 +341,48 @@ def test_frame_range_and_duration():
     return "range is inclusive; UI/backend snap last upward; source and generated durations shown"
 
 
+def test_minimax_h3_explicit_out_and_grid():
+    for selected_count, expected_generated in ((4, 5), (5, 5), (6, 22), (22, 22), (23, 39)):
+        assert mod._align_count(selected_count, "MiniMax H3") == expected_generated, (
+            selected_count, expected_generated)
+
+    with tempfile.TemporaryDirectory() as d:
+        for index in range(10):
+            value = index * 20
+            _png(os.path.join(d, "frame{}.png".format(index)), 8, 8, (value, value, value))
+
+        live = mod._live_metadata({
+            "source_mode": "path", "video_file": "", "path": d,
+            "first_frame": 2, "last_frame": 5, "output_fps": 37.5,
+            "preset": "MiniMax H3", "pad_multiple": "2",
+        })
+        assert live["source_count"] == 10
+        assert live["first_frame"] == 2 and live["source_last_frame"] == 5
+        assert live["snapped_last_frame"] == 6 and live["selected_count"] == 4
+        assert live["generated_count"] == 5 and live["output_fps"] == 37.5
+
+        expected = {
+            False: np.array([40, 60, 80, 100, 100], dtype=np.float32) / 255.0,
+            True: np.array([100, 80, 60, 40, 40], dtype=np.float32) / 255.0,
+        }
+        for reverse in (False, True):
+            out = _run(path=d, first_frame=2, last_frame=5, output_fps=37.5,
+                       preset="MiniMax H3", reverse=reverse)
+            img, fps, count = out.result[:3]
+            means = img.numpy().mean(axis=(1, 2, 3))
+            assert count == 5 and img.shape[0] == 5, (count, img.shape)
+            assert fps == 37.5, fps
+            assert np.allclose(means, expected[reverse], atol=1e-6), means
+
+            info = out.ui["media_range"][0]
+            assert info["source_count"] == 10
+            assert info["first_frame"] == 2 and info["source_last_frame"] == 5
+            assert info["snapped_last_frame"] == 6 and info["selected_count"] == 4
+            assert info["generated_count"] == 5 and info["output_fps"] == 37.5
+
+    return "MiniMax H3 grid boundaries; explicit OUT stays at frame 5, with forward/reverse tail freeze and 37.5 fps"
+
+
 def test_output_fps_validation():
     for bad in (0.0, -5.0, float("nan"), float("inf"), float("-inf")):
         r = _validate(output_fps=bad)
@@ -492,7 +534,8 @@ def test_ui_smoke():
 TESTS = [
     test_natural_sort, test_tiff, test_exr_clamp, test_invalid_sequence,
     test_mp4, test_audio_output, test_reverse, test_rotation, test_highbit_alignment, test_highbit_policy,
-    test_fps_independence, test_frame_range_and_duration, test_output_fps_validation, test_padding,
+    test_fps_independence, test_frame_range_and_duration, test_minimax_h3_explicit_out_and_grid,
+    test_output_fps_validation, test_padding,
     test_alpha_composite, test_schema, test_static, test_broken_chapter_proxy,
     test_arch_path_mode, test_ui_smoke, test_multichannel_browser_preview_audio,
 ]
