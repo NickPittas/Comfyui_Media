@@ -199,11 +199,18 @@ def _encode(images, path, fmt, fps, audio=None):
             command += ["-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
         else:
             command += ["-crf", "32", "-b:v", "0", "-pix_fmt", "yuv420p"]
-        if ext != "mov":
-            command += ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]
+        # Shiftloom prepares SDR clips as limited-range Rec.709. FFmpeg's implicit
+        # RGB-to-YUV conversion can use 601 even on HD, and leave the matrix unknown.
+        filters = [] if ext == "mov" else ["pad=ceil(iw/2)*2:ceil(ih/2)*2"]
+        filters.append("scale=in_range=pc:out_range=tv:out_color_matrix=bt709")
+        filters.append("setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709")
+        command += ["-vf", ",".join(filters), "-color_range", "tv", "-colorspace", "bt709",
+                    "-color_primaries", "bt709", "-color_trc", "bt709"]
         if wav_path:
+            # A decoded LTX audio latent can end before the final video frame.
+            samples = max(1, round(len(images) * rate / fps))
             command += ["-c:a", {"mp4": "aac", "webm": "libopus", "mov": "pcm_s16le"}[ext],
-                        "-t", str(len(images) / fps)]
+                        "-af", f"apad=whole_len={samples},atrim=end_sample={samples}"]
         command.append(path)
         _run_ffmpeg_pipe(command, lambda pipe: [pipe.write(_rgb(frame, alpha).tobytes()) for frame in images])
     finally:
