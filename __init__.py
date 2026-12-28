@@ -25,6 +25,7 @@ import asyncio
 import secrets
 import shutil
 import hashlib
+import stat
 import tempfile
 import threading
 import subprocess
@@ -112,9 +113,56 @@ def _browser_preview_path(path, codec):
     return output
 
 
+# Verify only Shiftloom's content-addressed, top-level inputs. Do not expose
+# arbitrary files or their hashes. A current read is required even on repeated requests.
+_INPUT_NAME = re.compile(r"sl-in-([0-9a-f]{64})(?:-[0-9]{1,10})?(?:-[0-9A-HJKMNP-TV-Z]{26})?\.(?:mov|mp4|png|wav|flac|jpg|jpeg|webp|bmp)")
+_INPUT_CHECKS = asyncio.Semaphore(2)
+
+
+def _check_shiftloom_input(name):
+    match = _INPUT_NAME.fullmatch(name)
+    if not match:
+        return None
+    path = os.path.join(folder_paths.get_input_directory(), name)
+    try:
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not os.path.samestat(before, opened) or not stat.S_ISREG(opened.st_mode):
+                return None
+            digest = hashlib.sha256()
+            size = 0
+            while chunk := stream.read(1024 * 1024):
+                size += len(chunk)
+                if size > opened.st_size:
+                    return None
+                digest.update(chunk)
+            after = os.lstat(path)
+            if (not os.path.samestat(opened, after) or size != opened.st_size or size != after.st_size
+                    or opened.st_mtime_ns != after.st_mtime_ns or after.st_nlink != 1):
+                return None
+            return size if digest.hexdigest() == match[1] else None
+    except OSError:
+        return None
+
+
 try:
     from aiohttp import web as _web
     from server import PromptServer as _PromptServer
+
+    @_PromptServer.instance.routes.get("/media-loader/verify-input")
+    async def _verify_shiftloom_input(request):
+        name = request.query.get("filename", "")
+        nonce = request.query.get("nonce", "")
+        if not _INPUT_NAME.fullmatch(name) or not re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{26}", nonce):
+            raise _web.HTTPNotFound()
+        async with _INPUT_CHECKS:
+            size = await asyncio.to_thread(_check_shiftloom_input, name)
+        return _web.json_response({"filename": name, "nonce": nonce, "verified_bytes": size},
+                                  headers={"Cache-Control": "no-store"})
 
     @_PromptServer.instance.routes.get("/media-loader/preview/{token}")
     async def _serve_video_preview(request):
